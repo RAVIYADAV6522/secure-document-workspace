@@ -6,6 +6,7 @@ Datastride full-stack assessment. People upload, version and share PDF, CSV and 
 
 - Design: **[ARCHITECTURE.md](ARCHITECTURE.md)** (the 10 questions plus diagrams)
 - Decisions, AI usage and verification: **[docs/DECISIONS.md](docs/DECISIONS.md)**
+- Every requirement → code → evidence: **[docs/REQUIREMENTS.md](docs/REQUIREMENTS.md)**
 - Threat model and known limitations: below
 
 ---
@@ -44,12 +45,13 @@ API_URL=http://localhost:4000 npm run dev   # UI on http://localhost:5173 (proxi
 cd server && npm install && npm test
 ```
 
-This runs **123 tests** against an in-memory MongoDB, so it needs no setup. (The first run downloads a MongoDB binary. Set `MONGO_URL_TEST=mongodb://localhost:27017` to use an existing server instead.)
+This runs **219 tests** against an in-memory MongoDB, so it needs no setup. (The first run downloads a MongoDB binary. Set `MONGO_URL_TEST=mongodb://localhost:27017` to use an existing server instead.)
 
 | File | What it proves |
 |---|---|
-| `test/authz.test.ts` | **Every relationship × every action** (admin, owner, editor with edit, editor with view, viewer with view, viewer with edit via group, editor with no access, viewer with no access) × (view, download, versions, old version, new version, list grants, create link, list links, delete). Plus share rules, lists, search and counts never leaking, **guessed, neighbouring, random and malformed ids all returning 404**, query-operator injection, and admin-only endpoints. |
+| `test/authz.test.ts` | **Every relationship × every action**: 8 relationships (admin, owner, editor with edit, editor with view, viewer with view, viewer with edit via group, editor with no access, viewer with no access) × 14 actions on an active document (view, download, versions, old version, new version, list/add/remove grants, create/list/revoke links, restore, purge, delete) **plus** × 7 actions on a **trashed** document. Plus share rules, lists, search and counts never leaking, **guessed, neighbouring, random and malformed ids all returning 404**, query-operator injection, and admin-only endpoints. |
 | `test/features.test.ts` | Trash (tombstones, restore exactness, purge, 7-day auto purge), temporary links (anonymous view, token not stored, **expiry while viewing**, early end, suspended in trash), groups (grant via group, **removal takes effect immediately**, group delete), **role changes on the next request with the same session**, **8 simultaneous version uploads**, and file validation (type, magic bytes, 5 MB). |
+| `scripts/ui-e2e.mjs` | **40 UI checks with real clicks** (Playwright) against the Docker stack: upload, rejection, refresh persistence, search and filter, new version, sharing, temp link (view → ended → content gone), role change while signed in, groups (add → access, remove → gone), trash → tombstone → restore → purge. |
 | `test/policy.test.ts` | Unit tests of the pure policy. Each defense layer is tested on its own. These were added after mutation testing showed two layers masking each other (see DECISIONS.md). |
 
 ## Demo accounts
@@ -77,20 +79,30 @@ The login page has one-click buttons that fill in each account.
 - Inline preview (TXT, CSV as a table, PDF), plus loading, empty, error and validation states. Responsive down to 375 px.
 - Docker Compose for the whole stack.
 
-## Assumptions (where the brief is silent)
+## Assumptions (where the brief is silent), and why
 
-1. An **edit grant** lets an editor upload new versions of someone else's document. It does **not** let them delete it, share it, or create temp links. Those belong to the owner and admins.
-2. An **owner whose role is lowered to viewer** keeps view and download access to their own documents but can no longer change, share, link or delete anything. The role cap always wins.
-3. **Admins** may grant `edit`. Editors may grant only `view`. Nobody can grant `edit` directly to a user whose role is viewer. A **group** grant of `edit` is allowed and is capped per member by that member's role.
-4. A **view** grant allows viewing and downloading every version. Download is treated as part of viewing.
-5. A document you can't see returns **404**, the same as one that doesn't exist (including malformed ids), never 403. So ids can't be probed. 403 is only returned when you can see the document but not do that action.
-6. **Trash:** everyone who had access sees a tombstone in their document list (name, who deleted it, when) but can't open it. The owner and admins see it under **Trash** and can open, restore or purge it. A trashed document can't be changed or shared until it's restored.
-7. **Temp links** always show the document's **current** version. A link is suspended (not deleted) while its document is in the trash, so restoring brings unexpired links back, exactly as they were. Permanent delete removes the links.
-8. The **7-day purge** is a periodic job (every 10 min by default), so a document disappears within about 10 minutes after the 7 days are up, not to the second.
-9. Every **new version** must be the same file type as the document.
-10. An admin **can't change their own role**, which prevents locking out the last admin. Roles are limited to admin, editor and viewer.
-11. **Deleting a group** removes its grants from every document.
-12. **Search** is a case-insensitive substring match on the filename.
+The brief says: "Where this brief is silent, make a reasonable decision and record it." Each assumption below says **what** we decided and **why**. The guiding rule is that when it's unclear, **the safer option wins**, because authorization correctness is 30% of the grade and the brief puts "correct and safe" first.
+
+| # | Assumption | Why |
+|---|---|---|
+| 1 | An **edit grant** lets an editor upload **new versions** of someone else's document. It does **not** let them delete it, share it, or create temp links. | The brief says owners and admins share and that editors manage *their own* documents. "Edit" most naturally means changing the content, and a version keeps history so nothing is lost. Deleting, re-sharing and anonymous links are destructive or widen access, so they stay with the owner and admins. |
+| 2 | An **owner demoted to viewer** keeps view and download access to their own documents, but loses every write action (new version, share, links, delete, restore). | "Viewers can never create, change or remove anything" is absolute, so writes must stop. Making their own files invisible to them would be surprising and isn't required, so they keep read access. |
+| 3 | **Admins** may grant `edit`. **Editors** may grant only `view`. **Nobody** can grant `edit` directly to a user whose role is viewer, and the API says why. A **group** grant of `edit` is allowed and is capped per member by their role. | The brief says editors give view only and viewers can never get edit. Refusing a direct edit grant to a viewer gives clear feedback instead of a grant that does nothing. A group mixes roles, so the cap is applied per member at check time, which also covers someone being demoted later. |
+| 4 | A **view** grant allows viewing **and downloading** every version. | The brief lists "upload and download" as core actions and says "the same access rules apply to every version". Viewing in a browser already gives the bytes, so blocking download would be pretend security for signed-in users. Strict view-only applies to anonymous temp links (5.2). |
+| 5 | Documents you can't see return **404** (also for malformed ids), never 403. **403** is only for a document you *can* see but an action you can't do. | "Invisible in every way… direct requests": a 403 would confirm the id exists. |
+| 6 | **Trash:** every grantee (direct or via a group) sees a **tombstone** in their normal document list (name, who deleted it, when) but can't open it. The owner and admins see it under **Trash**. A trashed document can't get new versions, sharing changes or new links until it's restored. | That's the wording of 5.1. Freezing a trashed document keeps "restore exactly as it was" true. |
+| 7 | **Restore** brings back versions, grants **and still-valid temp links**. Links are **suspended** while their document is in the trash, and a link that expired meanwhile stays expired. | "Restoring brings back… sharing exactly as it was". A temp link is a form of sharing. Suspending (not deleting) is the only way to restore exactly. |
+| 8 | A temp link always shows the document's **current version**. | The recipient expects "the document". Pinning a version would show stale content after an update. |
+| 9 | Temp link durations: **15 min, 1 h, 24 h** in the UI. The API accepts 1 min to 7 days. | These are the examples in the brief. The 7-day cap limits how long a leaked link can be used. |
+| 10 | **How strict "view only" is:** no download button, `Content-Disposition: inline`, `no-store`, no context menu, and the content is thrown away on expiry. We **don't** claim to stop screenshots or a browser "save as". | The brief asks us to decide and explain. Anything shown in a browser can be copied, so honest limits beat false guarantees (ARCHITECTURE §4). |
+| 11 | The **7-day purge** runs at startup and every **10 minutes**, so deletion is within about 10 min of the 7 days, not to the second. | A periodic job is simple, idempotent and testable. Precision to the second isn't required. |
+| 12 | Every **new version must be the same type** as the document (a TXT stays a TXT). | The document's type is metadata used for filtering and preview. Changing it between versions would make the type filter lie. |
+| 13 | File type is checked by **extension and content** (PDF magic bytes, text must be UTF-8 with no NUL bytes). The browser's MIME type is ignored. | "Anything else must be rejected": a renamed `.exe` must not pass. |
+| 14 | An admin **can't change their own role**. | Prevents locking out the last admin. |
+| 15 | **Deleting a group** removes its grants from every document. | Otherwise orphaned grants would be confusing. Removal must never leave hidden access behind. |
+| 16 | **Search** is a case-insensitive *substring* match on the filename, and the input is treated literally (regex escaped). | That's how people search for "report". Escaping prevents regex injection and ReDoS. |
+| 17 | Sessions last **8 hours**. Failed logins are limited to **10 per IP+email per 15 min**. | A working day's session. Basic protection against brute-forcing passwords. |
+| 18 | The `/api/directory` share picker (names and roles) is available to **editors and admins** only. | They need it to share. Viewers can't share, so they don't get the user list. |
 
 ## Threat-model note
 
@@ -111,7 +123,7 @@ The login page has one-click buttons that fill in each account.
 - **Early link revocation** reaches someone *already viewing* within about 10 seconds (the page polls every 10 s). Any new request is refused immediately. Expiry by time is exact, because the page runs a local countdown corrected for clock skew.
 - If the process crashes between writing a file and inserting its version row, there's an **unreferenced file** on disk. It's never served, but nothing cleans it up yet. The fix is a reconciliation sweep. A failed upload can leave a **gap in version numbers**.
 - Adding or replacing a grant is two updates (`$pull` then `$push`), so two concurrent changes to the *same* grant could leave a duplicate. The more generous one wins, so this can't escalate access.
-- No pagination (lists are capped at 500), and no frontend tests (the UI was checked manually and with headless browser screenshots).
+- No pagination (lists are capped at 500). No frontend unit tests. The UI is covered by the 40-check Playwright walkthrough (`scripts/ui-e2e.mjs`) instead.
 - The PDF preview uses the browser's PDF viewer, which can save a copy, including on the share page. That's accepted (ARCHITECTURE §4).
 - The login throttle and purge job are in-process (see ARCHITECTURE §9 for multi-instance fixes).
 - Optional extras (audit log, CSV inspector service, S3/MinIO) were not built.

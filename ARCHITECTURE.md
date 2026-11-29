@@ -1,7 +1,6 @@
 # Architecture — Secure Document Workspace
 
-> Written at the start of the build (first commit) and updated as the build went on.
-> Sections marked _(update)_ were revised after implementation.
+> The first version was written before any code (see the first commit, `91d13a4`). It was updated as the build went on, and the git history shows each change.
 
 ## 1. Main parts and request flow
 
@@ -62,7 +61,7 @@ concurrently (see §7 and the concurrency section).
 { $or: [ { ownerId: me }, { 'grants.subjectId': { $in: [me, ...myGroupIds] } } ] }
 ```
 
-with indexes on `ownerId`, `grants.subjectId` (multikey), `deletedAt`, `filename`. Search and the type
+with compound indexes `{ownerId, deletedAt}` and `{grants.subjectId, deletedAt}` (multikey), plus `{deletedAt}` for the purge job. Search and the type
 filter are ANDed onto the same query, and the count comes from the same query. So a hidden document can
 never show up in a list, a search, or a count. Admins skip the `$or`. With a lot of documents this stays
 an index scan over the caller's own and shared documents. Search is a case-insensitive escaped regex on
@@ -76,7 +75,7 @@ The whole policy is in **`server/src/policy.ts`**, which holds pure functions wi
   It takes the most generous of the direct grant and every group grant, then **caps it by role**:
   a `viewer` is capped at `view`, whatever the grant says.
 - `can(user, groupIds, doc, action)` returns a boolean for one of these actions:
-  `view, download, listVersions, uploadVersion, share, manageLinks, delete, viewTrashed, restore, purge`.
+  `seeTombstone, view (metadata, content, versions, download), uploadVersion, share, manageLinks, delete, restore, purge`.
 
 Role matrix (after role capping):
 
@@ -139,11 +138,11 @@ If a user is deleted, their next request gets 401.
 ## 7. Failure halfway through
 
 - **Upload / new version:** (1) the bytes are written to `uploads/<uuid>`, (2) `versionCounter` on the document is incremented atomically, (3) the version row is inserted,
-  (4) the document's `currentVersion` is moved forward with `$max`. If step 2 or 3 fails, the file is deleted in a `catch`. If the process
+  (4) the document's `currentVersion` is moved forward with a conditional update (`{currentVersion: {$lt: n}} → $set n`), so it only ever moves forward. If step 2 or 3 fails, the file is deleted in a `catch`. If the process
   crashes between steps, the file is orphaned but **never referenced**. A reconciliation sweep (deleting files with no version row) is
   documented as next work. A gap in the version numbers is possible after a failure and is accepted.
 - **Concurrent new versions:** step 2's `$inc` is atomic, so two uploads get different numbers (n+1 and n+2) and both are stored.
-  `$max` makes sure `currentVersion` ends up at the highest number whichever request finishes last. The unique index on (documentId, number) is a backstop.
+  The conditional update makes sure `currentVersion` ends up at the highest number whichever request finishes last. The unique index on (documentId, number) is a backstop.
 - **Permanent delete:** the database rows are removed first, then the files. A crash after the database step leaves orphan files (harmless
   and unreferenced), never a database row pointing at a missing file.
 
@@ -168,7 +167,18 @@ If a user is deleted, their next request gets 401.
 
 Role, group and link checks already read from the shared database, so they stay correct.
 
-## 10. Left out / next
+## 10. What I left out deliberately, and what's next
 
-See README → Known limitations. Next up: an audit log, an orphan-file reconciliation sweep, a CSV inspector service, S3 storage,
-virus scanning, per-user rate limits, pagination, and refresh-token rotation.
+**Left out deliberately** (in the 2.5 h timebox, correctness of the required features came first):
+- The optional extras: audit log, CSV inspector service, S3/MinIO storage.
+- Pagination (lists are capped at 500). The visibility query is indexed, so adding a cursor is a small change.
+- Malware scanning, a CSP header, MFA and account lockout, per-user quotas.
+- An orphan-file reconciliation sweep (orphans are possible only after a crash mid-upload, and they're never served).
+- Instant push of early link revocation to open viewers. Polling every 10 s was chosen over WebSockets for simplicity.
+
+**What I'd build next, in order:**
+1. **Audit log** (upload, download, share, link create/use, delete, role and group changes) with an admin view. It's the most valuable for a security product.
+2. **S3 storage** behind the same `storage.ts` interface, plus pre-signed downloads (needed for §8 and §9 anyway).
+3. A reconciliation job for orphan files, and a lease lock so only one instance purges.
+4. Pagination plus a text index for search.
+5. A CSP header, Redis-backed rate limits, and MFA for admins.
