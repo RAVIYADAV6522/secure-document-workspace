@@ -1,8 +1,15 @@
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
 
 const isTest = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
 
-const jwtSecret = process.env.JWT_SECRET ?? (isTest ? 'test-secret-not-for-production' : '');
+let jwtSecret = process.env.JWT_SECRET || (isTest ? 'test-secret-not-for-production' : '');
+if (!jwtSecret && process.env.ALLOW_EPHEMERAL_SECRET === 'true') {
+  // Demo convenience for `docker compose up`: a random secret per process start, so no secret lives in any file.
+  // Sessions are invalidated on restart. Production must set JWT_SECRET (see ARCHITECTURE section 8).
+  jwtSecret = randomBytes(32).toString('hex');
+  console.warn('JWT_SECRET not set: generated an ephemeral secret (sessions end when the API restarts).');
+}
 if (!jwtSecret || (jwtSecret === 'change-me' && process.env.NODE_ENV === 'production')) {
   throw new Error('JWT_SECRET must be set (see server/.env.example)');
 }
