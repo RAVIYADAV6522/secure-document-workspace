@@ -10,6 +10,9 @@ useDatabase();
 
 type Act = (a: Agent, id: string) => Promise<{ status: number }>;
 
+// Filled in by setup(): a live link on the document and a third user to grant to / revoke from.
+const ctx = { linkId: new Types.ObjectId().toString(), aliceId: new Types.ObjectId().toString() };
+
 const ACTIONS: Record<string, Act> = {
   viewMeta: (a, id) => a.get(`/api/documents/${id}`),
   download: (a, id) => a.get(`/api/documents/${id}/download`),
@@ -19,26 +22,37 @@ const ACTIONS: Record<string, Act> = {
   listGrants: (a, id) => a.get(`/api/documents/${id}/grants`),
   createLink: (a, id) => a.post(`/api/documents/${id}/links`).send({ durationMinutes: 15 }),
   listLinks: (a, id) => a.get(`/api/documents/${id}/links`),
+  addGrant: (a, id) => a.put(`/api/documents/${id}/grants`).send({ subjectType: 'user', subjectId: ctx.aliceId, level: 'view' }),
+  removeGrant: (a, id) => a.delete(`/api/documents/${id}/grants/user/${ctx.aliceId}`),
+  revokeLink: (a, id) => a.delete(`/api/documents/${id}/links/${ctx.linkId}`),
+  restoreActive: (a, id) => a.post(`/api/documents/${id}/restore`),
+  purgeActive: (a, id) => a.delete(`/api/documents/${id}/permanent`),
   softDelete: (a, id) => a.delete(`/api/documents/${id}`),
 };
+
+const MANAGE = { addGrant: 'ok', removeGrant: 'ok', revokeLink: 'ok', restoreActive: 409, purgeActive: 409 } as const;
+const GRANTEE = { addGrant: 403, removeGrant: 403, revokeLink: 403, restoreActive: 409, purgeActive: 409 } as const;
+const HIDDEN = { addGrant: 404, removeGrant: 404, revokeLink: 404, restoreActive: 404, purgeActive: 404 } as const;
 
 // Expected status per relationship. Grant changes are tested separately below.
 const OK = 'ok';
 const MATRIX: Record<string, Record<keyof typeof ACTIONS, number | typeof OK>> = {
-  admin: { viewMeta: OK, download: OK, listVersions: OK, downloadOldVersion: OK, uploadVersion: OK, listGrants: OK, createLink: OK, listLinks: OK, softDelete: OK },
-  owner: { viewMeta: OK, download: OK, listVersions: OK, downloadOldVersion: OK, uploadVersion: OK, listGrants: OK, createLink: OK, listLinks: OK, softDelete: OK },
-  editorWithEdit: { viewMeta: OK, download: OK, listVersions: OK, downloadOldVersion: OK, uploadVersion: OK, listGrants: 403, createLink: 403, listLinks: 403, softDelete: 403 },
-  editorWithView: { viewMeta: OK, download: OK, listVersions: OK, downloadOldVersion: OK, uploadVersion: 403, listGrants: 403, createLink: 403, listLinks: 403, softDelete: 403 },
-  viewerWithView: { viewMeta: OK, download: OK, listVersions: OK, downloadOldVersion: OK, uploadVersion: 403, listGrants: 403, createLink: 403, listLinks: 403, softDelete: 403 },
+  admin: { viewMeta: OK, download: OK, listVersions: OK, downloadOldVersion: OK, uploadVersion: OK, listGrants: OK, createLink: OK, listLinks: OK, softDelete: OK, ...MANAGE },
+  owner: { viewMeta: OK, download: OK, listVersions: OK, downloadOldVersion: OK, uploadVersion: OK, listGrants: OK, createLink: OK, listLinks: OK, softDelete: OK, ...MANAGE },
+  editorWithEdit: { viewMeta: OK, download: OK, listVersions: OK, downloadOldVersion: OK, uploadVersion: OK, listGrants: 403, createLink: 403, listLinks: 403, softDelete: 403, ...GRANTEE },
+  editorWithView: { viewMeta: OK, download: OK, listVersions: OK, downloadOldVersion: OK, uploadVersion: 403, listGrants: 403, createLink: 403, listLinks: 403, softDelete: 403, ...GRANTEE },
+  viewerWithView: { viewMeta: OK, download: OK, listVersions: OK, downloadOldVersion: OK, uploadVersion: 403, listGrants: 403, createLink: 403, listLinks: 403, softDelete: 403, ...GRANTEE },
   // Edit via a group is capped at view by the viewer role.
-  viewerWithEditViaGroup: { viewMeta: OK, download: OK, listVersions: OK, downloadOldVersion: OK, uploadVersion: 403, listGrants: 403, createLink: 403, listLinks: 403, softDelete: 403 },
-  editorNoAccess: { viewMeta: 404, download: 404, listVersions: 404, downloadOldVersion: 404, uploadVersion: 404, listGrants: 404, createLink: 404, listLinks: 404, softDelete: 404 },
-  viewerNoAccess: { viewMeta: 404, download: 404, listVersions: 404, downloadOldVersion: 404, uploadVersion: 404, listGrants: 404, createLink: 404, listLinks: 404, softDelete: 404 },
+  viewerWithEditViaGroup: { viewMeta: OK, download: OK, listVersions: OK, downloadOldVersion: OK, uploadVersion: 403, listGrants: 403, createLink: 403, listLinks: 403, softDelete: 403, ...GRANTEE },
+  editorNoAccess: { viewMeta: 404, download: 404, listVersions: 404, downloadOldVersion: 404, uploadVersion: 404, listGrants: 404, createLink: 404, listLinks: 404, softDelete: 404, ...HIDDEN },
+  viewerNoAccess: { viewMeta: 404, download: 404, listVersions: 404, downloadOldVersion: 404, uploadVersion: 404, listGrants: 404, createLink: 404, listLinks: 404, softDelete: 404, ...HIDDEN },
 };
 
 async function setup(relationship: string) {
   const agents = await loginAll();
   const docId = await uploadDoc(agents.bob);
+  ctx.linkId = (await agents.bob.post(`/api/documents/${docId}/links`).send({ durationMinutes: 60 })).body.id;
+  ctx.aliceId = await userId('alice');
   const charlieId = await userId('charlie');
   const davidId = await userId('david');
   let actor: Agent;
@@ -74,6 +88,46 @@ describe('authorization matrix: every relationship × every action', () => {
         it(`${action} → ${want}`, async () => {
           const { docId, actor } = await setup(relationship);
           const res = await ACTIONS[action](actor, docId);
+          if (want === OK) expect(res.status, `${relationship} ${action}`).toBeLessThan(300);
+          else expect(res.status, `${relationship} ${action}`).toBe(want);
+        });
+      }
+    });
+  }
+});
+
+// Same relationships, document in the trash (deleted by its owner Bob).
+const TRASH_ACTIONS: Record<string, Act> = {
+  tombstone: (a, id) => a.get(`/api/documents/${id}`),
+  openContent: (a, id) => a.get(`/api/documents/${id}/download`),
+  versions: (a, id) => a.get(`/api/documents/${id}/versions`),
+  uploadVersion: (a, id) => a.post(`/api/documents/${id}/versions`).attach('file', Buffer.from('v2'), 'report.txt'),
+  share: (a, id) => a.put(`/api/documents/${id}/grants`).send({ subjectType: 'user', subjectId: ctx.aliceId, level: 'view' }),
+  restore: (a, id) => a.post(`/api/documents/${id}/restore`),
+  purge: (a, id) => a.delete(`/api/documents/${id}/permanent`),
+};
+const T_MANAGER = { tombstone: OK, openContent: OK, versions: OK, uploadVersion: 409, share: 409, restore: OK, purge: OK };
+const T_GRANTEE = { tombstone: OK, openContent: 409, versions: 409, uploadVersion: 409, share: 409, restore: 403, purge: 403 };
+const T_HIDDEN = { tombstone: 404, openContent: 404, versions: 404, uploadVersion: 404, share: 404, restore: 404, purge: 404 };
+const TRASH_MATRIX: Record<string, Record<string, number | typeof OK>> = {
+  admin: T_MANAGER,
+  owner: T_MANAGER,
+  editorWithEdit: T_GRANTEE,
+  editorWithView: T_GRANTEE,
+  viewerWithView: T_GRANTEE,
+  viewerWithEditViaGroup: T_GRANTEE,
+  editorNoAccess: T_HIDDEN,
+  viewerNoAccess: T_HIDDEN,
+};
+
+describe('authorization matrix on a TRASHED document', () => {
+  for (const [relationship, expected] of Object.entries(TRASH_MATRIX)) {
+    describe(relationship, () => {
+      for (const [action, want] of Object.entries(expected)) {
+        it(`${action} → ${want}`, async () => {
+          const { agents, docId, actor } = await setup(relationship);
+          expect((await agents.bob.delete(`/api/documents/${docId}`)).status).toBe(200);
+          const res = await TRASH_ACTIONS[action](actor, docId);
           if (want === OK) expect(res.status, `${relationship} ${action}`).toBeLessThan(300);
           else expect(res.status, `${relationship} ${action}`).toBe(want);
         });
