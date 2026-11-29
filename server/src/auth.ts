@@ -58,17 +58,20 @@ export const requireAdmin: RequestHandler = (req, _res, next) => {
   next();
 };
 
-// Simple in-memory login throttle (per instance, see ARCHITECTURE §9).
-const attempts = new Map<string, { count: number; resetAt: number }>();
-function throttle(key: string) {
-  const now = Date.now();
-  const a = attempts.get(key);
-  if (!a || a.resetAt < now) {
-    attempts.set(key, { count: 1, resetAt: now + 15 * 60 * 1000 });
-    return;
+// Simple in-memory throttle on FAILED logins (per instance, see ARCHITECTURE §9).
+const failures = new Map<string, { count: number; resetAt: number }>();
+const MAX_FAILURES = 10;
+function assertNotThrottled(key: string) {
+  const f = failures.get(key);
+  if (f && f.resetAt > Date.now() && f.count >= MAX_FAILURES) {
+    throw new HttpError(429, 'Too many failed sign-in attempts. Try again in a few minutes.');
   }
-  a.count++;
-  if (a.count > 20) throw new HttpError(429, 'Too many sign-in attempts. Try again in a few minutes.');
+}
+function recordFailure(key: string) {
+  const now = Date.now();
+  const f = failures.get(key);
+  if (!f || f.resetAt < now) failures.set(key, { count: 1, resetAt: now + 15 * 60 * 1000 });
+  else f.count++;
 }
 
 const loginBody = z.object({ email: z.string().email(), password: z.string().min(1) });
@@ -77,10 +80,15 @@ export const authRouter = Router();
 
 authRouter.post('/login', async (req, res) => {
   const { email, password } = loginBody.parse(req.body);
-  throttle(`${req.ip}:${email.toLowerCase()}`);
+  const key = `${req.ip}:${email.toLowerCase()}`;
+  assertNotThrottled(key);
   const user = await User.findOne({ email: email.toLowerCase() });
   const ok = user ? await bcrypt.compare(password, user.passwordHash) : false;
-  if (!user || !ok) throw new HttpError(401, 'Incorrect email or password.');
+  if (!user || !ok) {
+    recordFailure(key);
+    throw new HttpError(401, 'Incorrect email or password.');
+  }
+  failures.delete(key);
   res.cookie(COOKIE, signSession(String(user._id)), {
     httpOnly: true,
     sameSite: 'strict',
